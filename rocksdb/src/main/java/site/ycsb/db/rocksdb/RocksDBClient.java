@@ -35,6 +35,14 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.Map;
+import java.util.TreeMap;
+
+import org.rocksdb.Statistics;
+import org.rocksdb.TickerType;
+
 /**
  * RocksDB binding for <a href="http://rocksdb.org/">RocksDB</a>.
  *
@@ -55,6 +63,9 @@ public class RocksDBClient extends DB {
   private static final ConcurrentMap<String, ColumnFamily> COLUMN_FAMILIES = new ConcurrentHashMap<>();
   private static final ConcurrentMap<String, Lock> COLUMN_FAMILY_LOCKS = new ConcurrentHashMap<>();
 
+  private static Statistics rocksDbStats;
+  private static WriteOptions writeOptions;
+
   @Override
   public void init() throws DBException {
     synchronized(RocksDBClient.class) {
@@ -62,7 +73,15 @@ public class RocksDBClient extends DB {
         rocksDbDir = Paths.get(getProperties().getProperty(PROPERTY_ROCKSDB_DIR));
         LOGGER.info("RocksDB data dir: " + rocksDbDir);
 
+        RocksDB.loadLibrary();
+        if (rocksDbStats == null) {
+          rocksDbStats = new Statistics();
+        }
+
         try {
+          writeOptions = new WriteOptions();
+          writeOptions.setSync(true);
+
           rocksDb = initRocksDB();
         } catch (final IOException | RocksDBException e) {
           throw new DBException(e);
@@ -104,20 +123,30 @@ public class RocksDBClient extends DB {
 
     if(cfDescriptors.isEmpty()) {
       final Options options = new Options()
+          .setStatistics(rocksDbStats)
           .optimizeLevelStyleCompaction()
           .setCreateIfMissing(true)
           .setCreateMissingColumnFamilies(true)
           .setIncreaseParallelism(rocksThreads)
           .setMaxBackgroundCompactions(rocksThreads)
+          // .setUseDirectReads(true)
+          // .setUseDirectIoForFlushAndCompaction(true)
+          // .setAllowMmapWrites(true)
+          // .setAllowMmapReads(true)
           .setInfoLogLevel(InfoLogLevel.INFO_LEVEL);
       dbOptions = options;
       return RocksDB.open(options, rocksDbDir.toAbsolutePath().toString());
     } else {
       final DBOptions options = new DBOptions()
+          .setStatistics(rocksDbStats)
           .setCreateIfMissing(true)
           .setCreateMissingColumnFamilies(true)
           .setIncreaseParallelism(rocksThreads)
           .setMaxBackgroundCompactions(rocksThreads)
+          // .setUseDirectReads(true)
+          // .setUseDirectIoForFlushAndCompaction(true)
+          // .setAllowMmapWrites(true)
+          // .setAllowMmapReads(true)
           .setInfoLogLevel(InfoLogLevel.INFO_LEVEL);
       dbOptions = options;
 
@@ -137,6 +166,30 @@ public class RocksDBClient extends DB {
     synchronized (RocksDBClient.class) {
       try {
         if (references == 1) {
+          if (writeOptions != null) {
+            writeOptions.close();
+            writeOptions = null;
+          }
+
+          System.err.println("--- COBRA WRITE SIZE DISTRIBUTION START ---");   
+          TreeMap<Integer, LongAdder> sortedDist = new TreeMap<>(WRITE_SIZE_DISTRIBUTION);
+          for (Map.Entry<Integer, LongAdder> entry : sortedDist.entrySet()) {
+              System.err.println("Size_" + entry.getKey() + ":" + entry.getValue().sum());
+          }
+          System.err.println("--- COBRA WRITE SIZE DISTRIBUTION END ---");
+          System.err.println("COBRA_TOTAL_LOGICAL_BYTES=" + COBRA_TOTAL_LOGICAL_BYTES.get());
+
+          if (rocksDbStats != null) {
+            // 總實體寫入量 (通常等同於下面三者的加總)
+            System.err.println("COBRA_DB_BYTES_WRITTEN=" + rocksDbStats.getTickerCount(TickerType.BYTES_WRITTEN));
+            // WAL 寫入量
+            System.err.println("COBRA_DB_WAL_BYTES=" + rocksDbStats.getTickerCount(TickerType.WAL_FILE_BYTES));
+            // MemTable Flush 到 L0 的寫入量
+            System.err.println("COBRA_DB_FLUSH_BYTES=" + rocksDbStats.getTickerCount(TickerType.FLUSH_WRITE_BYTES));
+            // Compaction 造成的寫入量
+            System.err.println("COBRA_DB_COMPACT_BYTES=" + rocksDbStats.getTickerCount(TickerType.COMPACT_WRITE_BYTES));
+          }
+
           for (final ColumnFamily cf : COLUMN_FAMILIES.values()) {
             cf.getHandle().close();
           }
@@ -212,6 +265,14 @@ public class RocksDBClient extends DB {
     }
   }
 
+  private static final AtomicLong COBRA_TOTAL_LOGICAL_BYTES = new AtomicLong(0);
+  private static final ConcurrentHashMap<Integer, LongAdder> WRITE_SIZE_DISTRIBUTION = new ConcurrentHashMap<>();
+
+  private void recordWriteSize(int size) {
+        WRITE_SIZE_DISTRIBUTION.computeIfAbsent(size, k -> new LongAdder()).increment();
+        COBRA_TOTAL_LOGICAL_BYTES.addAndGet(size + 8); // 原有的總量累加
+    }
+
   @Override
   public Status update(final String table, final String key, final Map<String, ByteIterator> values) {
     //TODO(AR) consider if this would be faster with merge operator
@@ -233,7 +294,12 @@ public class RocksDBClient extends DB {
       result.putAll(values);
 
       //store
+      // rocksDb.put(cf, writeOptions, key.getBytes(UTF_8), serializeValues(result));
       rocksDb.put(cf, key.getBytes(UTF_8), serializeValues(result));
+
+      byte[] keyBytes = key.getBytes(UTF_8);
+      byte[] serializedResult = serializeValues(result);
+      recordWriteSize(keyBytes.length + serializedResult.length);
 
       return Status.OK;
 
@@ -251,7 +317,12 @@ public class RocksDBClient extends DB {
       }
 
       final ColumnFamilyHandle cf = COLUMN_FAMILIES.get(table).getHandle();
-      rocksDb.put(cf, key.getBytes(UTF_8), serializeValues(values));
+      // rocksDb.put(cf, writeOptions,key.getBytes(UTF_8), serializeValues(values));
+      rocksDb.put(cf,key.getBytes(UTF_8), serializeValues(values));
+
+      byte[] keyBytes = key.getBytes(UTF_8);
+      byte[] valueBytes = serializeValues(values);
+      recordWriteSize(keyBytes.length + valueBytes.length);
 
       return Status.OK;
     } catch(final RocksDBException | IOException e) {
